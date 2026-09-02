@@ -70,6 +70,8 @@ _KIND_BY_ENTITY = {
     "Tag3": "tag", "Tag4": "tag",
     "Area2": "area", "Area3": "area",
     "Tombstone": "tombstone", "Tombstone2": "tombstone",
+    # Per-account app settings (Today ordering etc.), not user data.
+    "Settings5": "settings",
 }
 
 # Changes whose entity type this version doesn't know, counted by name.
@@ -205,9 +207,10 @@ def fold_commits(commits: Iterable[dict[str, Any]], state: RawState | None = Non
             if kind is None:
                 SKIPPED_ENTITIES[entity] += 1
                 continue
-            if kind == "tombstone":
-                # Tombstones record deletions of already-removed objects;
-                # the delete op itself is what mutates state.
+            if kind in ("tombstone", "settings"):
+                # Known but not modelled: tombstones record deletions of
+                # already-removed objects (the delete op itself is what
+                # mutates state) and settings carry no todos.
                 continue
             op = change.get("t")
             props = change.get("p") or {}

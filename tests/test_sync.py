@@ -122,6 +122,13 @@ def test_unknown_entity_types_are_skipped_not_fatal():
     sync.SKIPPED_ENTITIES.clear()
 
 
+def test_settings_entities_are_known_and_ignored():
+    sync.SKIPPED_ENTITIES.clear()
+    raw = sync.fold_commits([{"s": {"t": 1, "e": "Settings5", "p": {"x": 1}}}])
+    assert raw == {}
+    assert not sync.SKIPPED_ENTITIES
+
+
 def test_task7_folds_as_task():
     # Things.app started writing Task7 on 2026-08-21; same property set as Task6.
     state = state_from(
