@@ -31,8 +31,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 import zlib
+from collections import Counter
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -62,13 +64,21 @@ ENTITY_AREA = "Area3"
 
 # Current entity names plus the legacy ones still present in old histories.
 _KIND_BY_ENTITY = {
-    "Task3": "task", "Task4": "task", "Task6": "task",
+    "Task3": "task", "Task4": "task", "Task6": "task", "Task7": "task",
     "ChecklistItem": "checklist", "ChecklistItem2": "checklist",
     "ChecklistItem3": "checklist",
     "Tag3": "tag", "Tag4": "tag",
     "Area2": "area", "Area3": "area",
     "Tombstone": "tombstone", "Tombstone2": "tombstone",
 }
+
+# Changes whose entity type this version doesn't know, counted by name.
+# Things.app bumps entity versions (Task6 -> Task7, 2026-08-21) and every
+# change it writes afterwards is invisible to an old client; skipping them
+# silently made the CLI look healthy while its state went two weeks stale.
+# :func:`fetch_state` warns and ``things doctor`` fails while this is
+# non-empty.
+SKIPPED_ENTITIES: Counter[str] = Counter()
 
 # `tp` — a Task6 is a todo, a project, or a heading.
 TYPE_TODO = 0
@@ -192,7 +202,10 @@ def fold_commits(commits: Iterable[dict[str, Any]], state: RawState | None = Non
                 continue
             entity = change.get("e") or ""
             kind = _KIND_BY_ENTITY.get(entity)
-            if kind is None or kind == "tombstone":
+            if kind is None:
+                SKIPPED_ENTITIES[entity] += 1
+                continue
+            if kind == "tombstone":
                 # Tombstones record deletions of already-removed objects;
                 # the delete op itself is what mutates state.
                 continue
@@ -751,11 +764,26 @@ def fetch_state(client: api.Client | None = None) -> tuple[State, api.Client]:
     raw, head = load_cache(key)
     commits, new_head = client.pull_items(head)
     if commits:
+        before = dict(SKIPPED_ENTITIES)
         raw = fold_commits(commits, raw)
         save_cache(key, raw, new_head)
+        _warn_skipped(SKIPPED_ENTITIES - Counter(before))
     elif head == 0:
         save_cache(key, raw, new_head)
     return State(raw, new_head), client
+
+
+def _warn_skipped(skipped: Counter[str]) -> None:
+    """Loudly (stderr, so ``--json`` stdout stays clean) flag pulled changes
+    this version can't read — the state is now missing them."""
+    if not skipped:
+        return
+    names = ", ".join(f"{e} x{n}" for e, n in sorted(skipped.items()))
+    print(
+        f"things: skipped {sum(skipped.values())} change(s) of unknown entity "
+        f"type(s) [{names}] — the state is incomplete; upgrade things-cli",
+        file=sys.stderr,
+    )
 
 
 # ---------- write payloads ----------

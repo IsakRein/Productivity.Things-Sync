@@ -830,6 +830,14 @@ def cmd_doctor(args: SimpleNamespace) -> int:
                 f"{len(state.todos)} todos, {len(state.projects)} projects, "
                 f"{len(state.areas)} areas, {len(state.tags)} tags",
             )
+            skipped = sync.SKIPPED_ENTITIES
+            check(
+                "all entity types understood",
+                not skipped,
+                "every pulled change was folded" if not skipped else
+                "skipped " + ", ".join(f"{e} x{n}" for e, n in sorted(skipped.items()))
+                + " — upgrade things-cli (run `things refresh` to re-check the full history)",
+            )
         except (CloudError, SyncError) as e:
             check("cloud.culturedcode.com reachable", False, str(e))
 

@@ -113,8 +113,41 @@ def test_update_before_create_is_treated_as_create():
 
 
 def test_unknown_entity_types_are_skipped_not_fatal():
+    sync.SKIPPED_ENTITIES.clear()
     raw = sync.fold_commits([{"x": {"t": 0, "e": "Task99Future", "p": {"tt": "?"}}}])
     assert raw == {}
+    # ...but counted, so a pull can warn and `doctor` can fail: a silent skip
+    # is how a Task6->Task7 bump went unnoticed for two weeks.
+    assert sync.SKIPPED_ENTITIES == {"Task99Future": 1}
+    sync.SKIPPED_ENTITIES.clear()
+
+
+def test_task7_folds_as_task():
+    # Things.app started writing Task7 on 2026-08-21; same property set as Task6.
+    state = state_from(
+        {"a": {"t": 0, "e": "Task6", "p": {"tt": "Old", "st": 1, "tp": 0}}},
+        {"a": {"t": 1, "e": "Task7", "p": {"tt": "Renamed"}}},
+        {"b": {"t": 0, "e": "Task7", "p": {"tt": "New", "st": 1, "tp": 0}}},
+    )
+    assert state.todos["a"].title == "Renamed"
+    assert state.todos["b"].title == "New"
+    assert not sync.SKIPPED_ENTITIES
+
+
+def test_fetch_state_warns_about_skipped_entities(capsys, tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "CACHE_PATH", tmp_path / "state.json")
+
+    class FakeClient:
+        session = type("S", (), {"history_key": "k-test"})()
+
+        def pull_items(self, head):
+            return [{"x": {"t": 0, "e": "Task99Future", "p": {"tt": "?"}}}], head + 1
+
+    sync.SKIPPED_ENTITIES.clear()
+    sync.fetch_state(FakeClient())
+    err = capsys.readouterr().err
+    assert "Task99Future x1" in err and "upgrade things-cli" in err
+    sync.SKIPPED_ENTITIES.clear()
 
 
 def test_legacy_entity_names_still_fold():
