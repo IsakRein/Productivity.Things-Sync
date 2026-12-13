@@ -345,3 +345,38 @@ def test_edit_refuses_a_tag_cycle(nested, capsys):
     assert _run(["edit", "Projects", "--parent", "Flow"]) == 1
     assert "under itself" in capsys.readouterr().err
     assert nested.commits == []
+
+
+def test_commit_replays_once_after_an_unrelated_conflict(cloud):
+    from things_cli.api import CloudError
+
+    calls = []
+
+    class Racy(FakeClient):
+        def commit(self, changes, ancestor_index):
+            calls.append(ancestor_index)
+            if len(calls) == 1:
+                raise CloudError("Things Cloud HTTP 409 for x: conflict")
+            return ancestor_index + 1
+
+        def pull_items(self, start):
+            return [{"Zz9other1111111111111": {"t": 1, "e": "Task6", "p": {}}}], start + 1
+
+    state = State(sync.fold_commits([]), head_index=5)
+    assert sync.commit(Racy(), state, {TODO: {"t": 1, "e": "Task6", "p": {"tt": "x"}}}) == 7
+    assert calls == [5, 6]
+
+
+def test_commit_refuses_to_replay_over_a_conflicting_change(cloud):
+    from things_cli.api import CloudError
+
+    class Racy(FakeClient):
+        def commit(self, changes, ancestor_index):
+            raise CloudError("Things Cloud HTTP 409 for x: conflict")
+
+        def pull_items(self, start):
+            return [{TODO: {"t": 1, "e": "Task6", "p": {"tt": "theirs"}}}], start + 1
+
+    state = State(sync.fold_commits([]), head_index=5)
+    with pytest.raises(CloudError, match="changed in Things meanwhile"):
+        sync.commit(Racy(), state, {TODO: {"t": 1, "e": "Task6", "p": {"tt": "x"}}})

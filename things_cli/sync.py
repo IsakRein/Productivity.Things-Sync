@@ -1482,7 +1482,21 @@ def commit(client: api.Client, state: State, changes: dict[str, dict[str, Any]])
     """
     for uuid in changes:
         base58.validate(uuid)
-    head = client.commit(changes, state.head_index)
+    try:
+        head = client.commit(changes, state.head_index)
+    except api.CloudError as e:
+        # 409: someone else committed since our pull (Things.app reacts to
+        # new entities within seconds, and the mini writes on a loop). Safe
+        # to replay once if none of those commits touched what we're writing.
+        if "HTTP 409" not in str(e):
+            raise
+        commits, new_head = client.pull_items(state.head_index)
+        touched = {u for c in commits for u in c}
+        if touched & set(changes):
+            raise api.CloudError(
+                "the items being written changed in Things meanwhile — re-run"
+            ) from e
+        head = client.commit(changes, new_head)
     # The commit is now upstream; drop the cache so the next read re-folds
     # it rather than showing pre-write state.
     clear_cache()
