@@ -311,6 +311,7 @@ class State:
                     tags=tuple(
                         tag_title.get(t, t) for t in _tag_ids(p.get("tg"))
                     ),
+                    tag_ids=_tag_ids(p.get("tg")),
                     created=dt_from_ts(p.get("cd")),
                     modified=dt_from_ts(p.get("md")),
                     stopped=dt_from_ts(p.get("sp")),
@@ -389,6 +390,7 @@ class State:
                 heading_id=heading_id,
                 heading_title=heading.title if heading else None,
                 tags=tuple(tag_title.get(t, t) for t in _tag_ids(p.get("tg"))),
+                tag_ids=_tag_ids(p.get("tg")),
                 created=dt_from_ts(p.get("cd")),
                 modified=dt_from_ts(p.get("md")),
                 stopped=dt_from_ts(p.get("sp")),
@@ -554,8 +556,77 @@ class State:
         ]
         return sorted(items, key=lambda t: t.index)
 
-    def todos_with_tag(self, tag_title: str) -> list[Todo]:
-        return _by_index(t for t in self._live() if tag_title in t.tags)
+    # -- tags -----------------------------------------------------------
+    #
+    # Tags nest (`pn` holds the parent's id). A tag's *path* is its title
+    # chain from the root, slash-joined: tag Flow under tag Projects is
+    # ``Projects/Flow``. Filtering by a tag includes its descendants, the
+    # way Things' own tag filter does.
+
+    def tag_path(self, uuid: str) -> str:
+        parts: list[str] = []
+        seen: set[str] = set()
+        cur: str | None = uuid
+        while cur and cur in self.tags and cur not in seen:
+            seen.add(cur)
+            parts.append(self.tags[cur].title)
+            cur = self.tags[cur].parent_id
+        return "/".join(reversed(parts))
+
+    def tag_descendants(self, uuid: str) -> set[str]:
+        """``uuid`` plus every tag nested under it, at any depth."""
+        children: dict[str, list[str]] = {}
+        for t in self.tags.values():
+            if t.parent_id:
+                children.setdefault(t.parent_id, []).append(t.id)
+        out, stack = set(), [uuid]
+        while stack:
+            cur = stack.pop()
+            if cur in out:
+                continue
+            out.add(cur)
+            stack.extend(children.get(cur, ()))
+        return out
+
+    def tag_id(self, ref: str) -> str:
+        """Resolve one tag reference: a path (``Projects/Flow``), an exact
+        title, a full id, or a unique id prefix. A title shared by several
+        tags is refused (use the path or an id)."""
+        ref = ref.strip()
+        if not ref:
+            raise SyncError("empty tag name")
+        if ref in self.tags:
+            return ref
+        if "/" in ref:
+            hits = [u for u in self.tags if self.tag_path(u) == ref]
+            if len(hits) == 1:
+                return hits[0]
+        titled = [u for u, t in self.tags.items() if t.title == ref]
+        if len(titled) == 1:
+            return titled[0]
+        if len(titled) > 1:
+            paths = ", ".join(sorted(self.tag_path(u) for u in titled))
+            raise SyncError(f"{len(titled)} tags are titled {ref!r} ({paths}) — use the path")
+        matches = [u for u in self.tags if u.startswith(ref)]
+        if len(matches) == 1:
+            return matches[0]
+        raise SyncError(f"unknown tag {ref!r} (create it with `things add-tag`)")
+
+    def todos_with_tag(
+        self, ref: str, *, open_only: bool = True, include_children: bool = True
+    ) -> list[Todo]:
+        """Todos carrying the tag (or, by default, any tag nested under it).
+        ``open_only`` keeps to the live lists; otherwise every untrashed
+        todo, logbook included."""
+        uuid = self.tag_id(ref)
+        wanted = self.tag_descendants(uuid) if include_children else {uuid}
+        pool = self._live() if open_only else [
+            t for t in self.todos.values() if not t.trashed and not t.is_template
+        ]
+        return _by_index(t for t in pool if wanted & set(t.tag_ids))
+
+    def next_tag_index(self) -> int:
+        return _after([t.index for t in self.tags.values()])
 
     def search(self, query: str) -> tuple[list[Todo], list[Project]]:
         q = query.lower()
@@ -594,6 +665,10 @@ class State:
         for kind, bucket in buckets:
             if ref in bucket:
                 return kind, ref
+        if "/" in ref:
+            paths = [u for u in self.tags if self.tag_path(u) == ref]
+            if len(paths) == 1:
+                return "tag", paths[0]
 
         # Exact title across every kind. Titles aren't unique in Things, so
         # more than one hit is refused rather than guessed at — this same
@@ -632,21 +707,13 @@ class State:
         return uuid
 
     def tag_ids_for(self, names: Iterable[str]) -> list[str]:
-        """Map tag titles (or ids/prefixes) onto tag ids."""
-        by_title = {t.title: uid for uid, t in self.tags.items()}
-        out = []
+        """Map tag references (paths, titles, ids/prefixes) onto tag ids."""
+        out: list[str] = []
         for name in names:
-            name = name.strip()
-            if not name:
-                continue
-            if name in by_title:
-                out.append(by_title[name])
-                continue
-            matches = [uid for uid in self.tags if uid.startswith(name)]
-            if len(matches) == 1:
-                out.append(matches[0])
-            else:
-                raise SyncError(f"unknown tag {name!r} (create it in Things first)")
+            if name.strip():
+                uid = self.tag_id(name)
+                if uid not in out:
+                    out.append(uid)
         return out
 
     # -- sort placement ---------------------------------------------------
@@ -1241,12 +1308,33 @@ def build_create_area(
 
 
 def build_create_tag(
-    title: str, *, index: int = 0
+    title: str, *, parent_id: str | None = None, index: int = 0
 ) -> tuple[str, dict[str, dict[str, Any]]]:
-    """Full Tag4 property set."""
+    """Full Tag4 property set; ``parent_id`` nests it under another tag."""
     uuid = base58.new_uuid()
-    props = {"ix": index, "pn": [], "sh": None, "tt": title, "xx": _conflict_meta()}
+    pn = [base58.validate(parent_id)] if parent_id else []
+    props = {"ix": index, "pn": pn, "sh": None, "tt": title, "xx": _conflict_meta()}
     return uuid, {uuid: {"t": OP_CREATE, "e": ENTITY_TAG, "p": props}}
+
+
+def build_update_tag(
+    uuid: str,
+    entity: str = ENTITY_TAG,
+    *,
+    title: Any = UNSET,
+    parent_id: Any = UNSET,
+) -> dict[str, dict[str, Any]]:
+    """Sparse tag patch: retitle and/or move it (``parent_id=None`` makes
+    it top-level). Tags carry no `md` stamp."""
+    base58.validate(uuid)
+    props: dict[str, Any] = {}
+    if title is not UNSET:
+        if not title:
+            raise SyncError("a tag needs a title")
+        props["tt"] = title
+    if parent_id is not UNSET:
+        props["pn"] = [base58.validate(parent_id)] if parent_id else []
+    return {uuid: {"t": OP_UPDATE, "e": entity, "p": props}}
 
 
 def build_update(

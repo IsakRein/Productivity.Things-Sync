@@ -62,8 +62,8 @@ Reads:
 | `status` | account summary + today's load |
 | `inbox` / `today` / `upcoming` / `anytime` / `someday` | built-in lists |
 | `logbook [--limit N]` / `trash` / `deadlines` | history and due work |
-| `todos [--project/--area/--tag/--search/--all]` | filtered todos |
-| `projects [--area] [--all]`, `areas`, `tags` | containers |
+| `todos [--project/--area/--tag/--search/--all]` | filtered todos (`--tag` includes nested tags) |
+| `projects [--area] [--all]`, `areas`, `tags` | containers (`tags` is a tree; `--json` adds each tag's `path`) |
 | `show <id>` | a todo/project/area/tag/heading in detail |
 | `search <query>` | title/notes across todos and projects |
 
@@ -73,7 +73,8 @@ Writes:
 |---|---|
 | `add <title>` | new todo (`--when`, `--deadline`, `--notes`, `--tags`, `--project`, `--area`, `--heading`, `--checklist`, `--evening`, `--repeat`, `--deadline-early`, `--reminder`) |
 | `add-project` / `add-area` | new containers |
-| `edit <id>` | change only the fields you pass |
+| `add-tag <title> [--parent TAG]` | new tag, optionally nested |
+| `edit <id>` | change only the fields you pass (on a tag: `--title`, `--parent`) |
 | `reorder <id...>` | pin todos to the top of Today (`--bottom` for the end) |
 | `complete` / `cancel` / `reopen` `<id>` | status |
 | `delete <id> --yes` | remove |
@@ -83,7 +84,8 @@ of sending it. Every read takes `--json`.
 
 Identifiers are Things' own; anywhere an `<id>` is accepted you can pass a
 full id, a unique id prefix (the 8-char one the tables show), or — for
-projects, areas, and tags — an exact title.
+projects, areas, and tags — an exact title. A nested tag can also be named
+by its path, `Projects/Flow` (titles alone are refused when two tags share one).
 
 ### Scheduling
 

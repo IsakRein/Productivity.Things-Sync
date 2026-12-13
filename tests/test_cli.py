@@ -277,3 +277,71 @@ def test_help_lists_every_command(capsys):
     out = capsys.readouterr().out
     for name in ("today", "add", "edit", "complete", "delete", "doctor"):
         assert name in out
+
+
+# ---------- nested tags ----------
+
+ROOT_TAG = "R7wq8oN6hY3vC2tGkZ9pLm"
+CHILD_TAG = "C3xKfP9qZ2mV8nB5tH4jWd"
+TAGGED = "T5yHn8Lp3qR6vX2kM9cZbF"
+
+
+@pytest.fixture
+def nested(monkeypatch):
+    """Tags Projects > Flow, one todo tagged Flow."""
+    commits = [
+        {ROOT_TAG: {"t": 0, "e": "Tag4", "p": {"tt": "Projects", "ix": 0, "pn": []}}},
+        {CHILD_TAG: {"t": 0, "e": "Tag4", "p": {"tt": "Flow", "ix": 1, "pn": [ROOT_TAG]}}},
+        {TAGGED: {"t": 0, "e": "Task6", "p": {"tt": "Tagged todo", "tp": 0, "st": 1, "tg": [CHILD_TAG]}}},
+    ]
+    state = State(sync.fold_commits(commits), head_index=7)
+    client = FakeClient()
+    monkeypatch.setattr(sync, "fetch_state", lambda *a, **k: (state, client))
+    monkeypatch.setattr(sync, "clear_cache", lambda: None)
+    return client
+
+
+def test_tags_json_carries_the_path(nested, capsys):
+    _run(["tags", "--json"])
+    rows = {r["title"]: r for r in json.loads(capsys.readouterr().out)}
+    assert rows["Flow"]["path"] == "Projects/Flow"
+    assert rows["Flow"]["parent_title"] == "Projects"
+    assert rows["Projects"]["path"] == "Projects"
+
+
+def test_filtering_by_a_parent_tag_includes_nested_tags(nested, capsys):
+    _run(["todos", "--tag", "Projects", "--json"])
+    assert [t["title"] for t in json.loads(capsys.readouterr().out)] == ["Tagged todo"]
+
+
+def test_tag_paths_resolve_in_add(nested):
+    assert _run(["add", "x", "--tags", "Projects/Flow"]) == 0
+    (changes, _), = nested.commits
+    assert next(iter(changes.values()))["p"]["tg"] == [CHILD_TAG]
+
+
+def test_add_tag_nests_under_the_parent(nested):
+    assert _run(["add-tag", "Atlas", "--parent", "Projects"]) == 0
+    (changes, _), = nested.commits
+    (change,) = changes.values()
+    assert change["e"] == "Tag4" and change["t"] == sync.OP_CREATE
+    assert change["p"]["tt"] == "Atlas" and change["p"]["pn"] == [ROOT_TAG]
+
+
+def test_add_tag_refuses_a_duplicate_title(nested, capsys):
+    assert _run(["add-tag", "Flow"]) == 1
+    assert "already exists" in capsys.readouterr().err
+    assert nested.commits == []
+
+
+def test_edit_moves_and_retitles_a_tag(nested):
+    assert _run(["edit", "Projects/Flow", "--title", "Flow2", "--parent="]) == 0
+    (changes, _), = nested.commits
+    assert changes[CHILD_TAG]["t"] == sync.OP_UPDATE
+    assert changes[CHILD_TAG]["p"] == {"tt": "Flow2", "pn": []}
+
+
+def test_edit_refuses_a_tag_cycle(nested, capsys):
+    assert _run(["edit", "Projects", "--parent", "Flow"]) == 1
+    assert "under itself" in capsys.readouterr().err
+    assert nested.commits == []

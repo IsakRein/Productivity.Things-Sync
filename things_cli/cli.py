@@ -240,7 +240,7 @@ def cmd_todos(args: SimpleNamespace) -> int:
                 state.require(args.area, "area"), open_only=not args.all
             )
         elif args.tag:
-            todos = state.todos_with_tag(args.tag)
+            todos = state.todos_with_tag(args.tag, open_only=not args.all)
         else:
             todos = [t for t in state.todos.values() if not t.trashed]
             if not args.all:
@@ -304,9 +304,29 @@ def cmd_areas(args: SimpleNamespace) -> int:
 
 def cmd_tags(args: SimpleNamespace) -> int:
     state, _client = cloud_state()
-    tags = sorted(state.tags.values(), key=lambda t: t.index)
+    # Tree order: each tag right after its parent, siblings by index.
+    kids: dict[str | None, list] = {}
+    for t in state.tags.values():
+        parent = t.parent_id if t.parent_id in state.tags else None
+        kids.setdefault(parent, []).append(t)
+    tags: list = []
+
+    def walk(parent: str | None, depth: int) -> None:
+        for t in sorted(kids.get(parent, []), key=lambda t: t.index):
+            if any(t is seen for seen, _ in tags):
+                continue
+            tags.append((t, depth))
+            walk(t.id, depth + 1)
+
+    walk(None, 0)
     if args.json:
-        print(json.dumps([to_json_dict(t) for t in tags], indent=2))
+        rows = []
+        for t, _depth in tags:
+            d = to_json_dict(t)
+            d["parent_title"] = state.tags[t.parent_id].title if t.parent_id in state.tags else None
+            d["path"] = state.tag_path(t.id)
+            rows.append(d)
+        print(json.dumps(rows, indent=2))
         return 0
     if not tags:
         console.print("[dim]no tags[/dim]")
@@ -317,11 +337,11 @@ def cmd_tags(args: SimpleNamespace) -> int:
     table.add_column("Shortcut", no_wrap=True)
     table.add_column("Parent", style="dim")
     table.add_column("Used", justify="right", no_wrap=True)
-    for t in tags:
-        used = len(state.todos_with_tag(t.title))
+    for t, depth in tags:
+        used = len(state.todos_with_tag(t.id, include_children=False))
         table.add_row(
             t.id[:8],
-            Text(t.title, style="magenta"),
+            Text("  " * depth + t.title, style="magenta"),
             t.shortcut,
             state.tags[t.parent_id].title if t.parent_id in state.tags else "",
             str(used) if used else "",
@@ -473,7 +493,7 @@ def cmd_show(args: SimpleNamespace) -> int:
         return 0
     if kind == "tag":
         tag = state.tags[uuid]
-        todos = state.todos_with_tag(tag.title)
+        todos = state.todos_with_tag(tag.id, include_children=False)
         if args.json:
             d = to_json_dict(tag)
             d["todos"] = [to_json_dict(t) for t in todos]
@@ -620,13 +640,72 @@ def cmd_add_area(args: SimpleNamespace) -> int:
     return 0
 
 
+def cmd_add_tag(args: SimpleNamespace) -> int:
+    state, client = cloud_state()
+    try:
+        title = args.title.strip()
+        if "/" in title:
+            raise SyncError("a tag title can't contain '/' (nest with --parent)")
+        parent_id = state.tag_id(args.parent) if args.parent else None
+        clash = [u for u, t in state.tags.items() if t.title == title]
+        if clash:
+            raise SyncError(f"a tag titled {title!r} already exists "
+                            f"({state.tag_path(clash[0])})")
+        uuid, changes = sync.build_create_tag(
+            title, parent_id=parent_id, index=state.next_tag_index()
+        )
+        if not _commit(state, client, changes, args):
+            return 0
+    except (SyncError, CloudError) as e:
+        err_console.print(f"[bold red]error:[/bold red] {e}")
+        return 1
+    line = Text.from_markup("[bold green]＋ added tag[/bold green] ")
+    line.append(f"{state.tag_path(parent_id)}/{title}" if parent_id else title)
+    line.append(f"  {uuid[:8]}", style="dim")
+    console.print(line)
+    return 0
+
+
+def _edit_tag(state: State, client, uuid: str, args: SimpleNamespace) -> int:
+    """`edit` on a tag: --title retitles, --parent moves it (--parent= to
+    the top level). Nothing else applies to a tag."""
+    others = [f for f in ("notes", "when", "deadline", "tags", "project", "area", "heading")
+              if getattr(args, f) is not None] + (["evening"] if args.evening or args.no_evening else [])
+    if others:
+        raise SyncError(f"a tag takes only --title/--parent (got --{others[0]})")
+    title: object = UNSET
+    if args.title is not None:
+        title = args.title.strip()
+        if "/" in title:
+            raise SyncError("a tag title can't contain '/' (nest with --parent)")
+        if any(t.title == title and u != uuid for u, t in state.tags.items()):
+            raise SyncError(f"a tag titled {title!r} already exists")
+    parent: object = UNSET
+    if args.parent is not None:
+        parent = state.tag_id(args.parent) if args.parent else None
+        if parent and parent in state.tag_descendants(uuid):
+            raise SyncError("can't nest a tag under itself or one of its own children")
+    if title is UNSET and parent is UNSET:
+        raise SyncError("nothing to change (pass --title/--parent)")
+    before = state.tag_path(uuid)
+    changes = sync.build_update_tag(uuid, state.entity_of(uuid), title=title, parent_id=parent)
+    if not _commit(state, client, changes, args):
+        return 0
+    console.print(Text.assemble(("✎ edited tag ", "bold"), before))
+    return 0
+
+
 def cmd_edit(args: SimpleNamespace) -> int:
     """Only the fields you pass change; `--when=` / `--deadline=` clear."""
     state, client = cloud_state()
     try:
         kind, uuid = state.resolve(args.id)
+        if kind == "tag":
+            return _edit_tag(state, client, uuid, args)
+        if args.parent is not None:
+            raise SyncError("--parent only applies to tags")
         if kind not in ("todo", "project"):
-            raise SyncError(f"{args.id!r} is a {kind}; edit takes a todo or project")
+            raise SyncError(f"{args.id!r} is a {kind}; edit takes a todo, project or tag")
         if args.evening and args.no_evening:
             raise SyncError("--evening and --no-evening are opposites; pass one")
         project_id, area_id, heading_id = _container(state, args)
@@ -894,7 +973,7 @@ COMMANDS: list[Command] = [
         [
             Flag("--project", True, "filter by project (title or id)", "REF"),
             Flag("--area", True, "filter by area (title or id)", "REF"),
-            Flag("--tag", True, "filter by tag name", "NAME"),
+            Flag("--tag", True, "filter by tag (title, path or id; includes nested tags)", "TAG"),
             Flag("--search", True, "title/notes substring", "TEXT"),
             Flag("--all", False, "include completed/canceled"),
             _JSON,
@@ -980,8 +1059,15 @@ COMMANDS: list[Command] = [
         [Arg("title", "area title", variadic=True)],
     ),
     Command(
+        "add-tag",
+        "Add a tag (optionally nested under another)",
+        cmd_add_tag,
+        [Flag("--parent", True, "nest under this tag (title, path or id)", "TAG"), _DRY],
+        [Arg("title", "tag title", variadic=True)],
+    ),
+    Command(
         "edit",
-        "Edit a todo/project by id (only the fields you pass change)",
+        "Edit a todo/project/tag (only the fields you pass change)",
         cmd_edit,
         [
             Flag("--title", True, "new title", "TEXT"),
@@ -994,9 +1080,10 @@ COMMANDS: list[Command] = [
             Flag("--heading", True, "move under heading (--heading= clears)", "REF"),
             Flag("--evening", False, "move to This Evening"),
             Flag("--no-evening", False, "move out of This Evening"),
+            Flag("--parent", True, "tags only: nest under this tag (--parent= un-nests)", "TAG"),
             _DRY,
         ],
-        [Arg("id", "id or unique id prefix")],
+        [Arg("id", "id, unique id prefix, or a tag's title/path")],
     ),
     Command(
         "reorder",

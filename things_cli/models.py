@@ -54,6 +54,7 @@ class Todo:
     heading_id: str | None = None
     heading_title: str | None = None
     tags: tuple[str, ...] = ()
+    tag_ids: tuple[str, ...] = ()
     created: datetime | None = None
     modified: datetime | None = None
     stopped: datetime | None = None   # completion/cancellation time
@@ -75,6 +76,7 @@ class Project:
     area_id: str | None = None
     area_title: str | None = None
     tags: tuple[str, ...] = ()
+    tag_ids: tuple[str, ...] = ()
     created: datetime | None = None
     modified: datetime | None = None
     stopped: datetime | None = None
